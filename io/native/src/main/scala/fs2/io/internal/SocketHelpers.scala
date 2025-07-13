@@ -573,7 +573,7 @@ private[io] object SocketHelpers {
           case None =>
             F.raiseError(new Exception("No IPv4Address found for Network Interface"))
         },
-      _ =>  F.raiseError(new Exception("Source Specific Multicast not implemented for IPv6Address"))
+      _ => F.raiseError(new Exception("Source Specific Multicast not implemented for IPv6Address"))
     )
 
   def block[F[_]](fd: CInt, group: IpAddress, interface: NetworkInterface, source: IpAddress)(
@@ -593,7 +593,7 @@ private[io] object SocketHelpers {
           case None =>
             F.raiseError(new Exception("No IPv4Address found for Network Interface"))
         },
-      _ =>  F.raiseError(new Exception("Block not implemented for IPv6Address"))
+      _ => F.raiseError(new Exception("Block not implemented for IPv6Address"))
     )
 
   def unblock[F[_]](fd: CInt, group: IpAddress, interface: NetworkInterface, source: IpAddress)(
@@ -613,7 +613,7 @@ private[io] object SocketHelpers {
           case None =>
             F.raiseError(new Exception("No IPv4Address found for Network Interface"))
         },
-      _ =>  F.raiseError(new Exception("Unblock not implemented for IPv6Address"))
+      _ => F.raiseError(new Exception("Unblock not implemented for IPv6Address"))
     )
 
   private[io] def setIpv4MulticastMembership[F[_]](
