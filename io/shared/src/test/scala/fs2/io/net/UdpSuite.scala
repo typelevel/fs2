@@ -31,34 +31,8 @@ import com.comcast.ip4s._
 
 import scala.concurrent.duration._
 
-object UdpSuite {
-
-  /** Tags tests that send multicast to the local network, which the macOS 15+ GitHub runners block
-    * (https://github.com/actions/runner-images/issues/10924), so the macOS CI job excludes them.
-    */
-  val Multicast = new munit.Tag("Multicast")
-}
-
-class IOUdpSuite extends UdpSuite {
-  protected override val network = Network[IO]
-}
-
-class AsyncUdpSuite extends UdpSuite {
-  protected override val network = Network.forAsync[IO]
-}
-
-trait UdpSuite extends Fs2Suite with UdpSuitePlatform {
-  protected def network: Network[IO]
-
-  private def reuse(option: SocketOption) = {
-    val options = List(option)
-
-    network.bindDatagramSocket(options = options).use { socket1 =>
-      network.bindDatagramSocket(socket1.address, options).use_
-    }
-  }
-
-  private def sendAndReceive(socket: DatagramSocket[IO], toSend: Datagram): IO[Datagram] =
+class UdpSuite extends Fs2Suite {
+  def sendAndReceive(socket: DatagramSocket[IO], toSend: Datagram): IO[Datagram] =
     socket
       .write(toSend) >> socket.read.timeoutTo(1.second, IO.defer(sendAndReceive(socket, toSend)))
 
