@@ -22,8 +22,10 @@
 package fs2
 
 import scala.concurrent.duration.*
+import java.util.concurrent.ConcurrentLinkedQueue
 import cats.effect.IO
 import cats.effect.kernel.{Deferred, Ref}
+import cats.effect.unsafe.IORuntime
 import cats.effect.testkit.TestControl
 import org.scalacheck.effect.PropF.forAllF
 
@@ -80,6 +82,33 @@ class StreamMergeSuite extends Fs2Suite {
           }
         }
     }
+
+    if (isJVM)
+      test("upstream failure is not reported as unhandled") {
+        val unhandled = new ConcurrentLinkedQueue[Throwable]()
+        val runtime = IORuntime
+          .builder()
+          .setFailureReporter { t =>
+            unhandled.add(t)
+            ()
+          }
+          .build()
+
+        try {
+          val boom = new RuntimeException("boom")
+          val results = Stream
+            .raiseError[IO](boom)
+            .merge(Stream.never[IO])
+            .compile
+            .drain
+            .attempt
+            .replicateA(2000)
+            .unsafeRunSync()(runtime)
+
+          assertEquals(results, List.fill(2000)(Left(boom)))
+          assertEquals(unhandled.size(), 0)
+        } finally runtime.shutdown()
+      }
 
     test("run finalizers of inner streams first") {
       forAllF { (s: Stream[Pure, Int], leftBiased: Boolean) =>
