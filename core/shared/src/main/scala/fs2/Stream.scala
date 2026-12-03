@@ -2103,7 +2103,7 @@ final class Stream[+F[_], +O] private[fs2] (private[fs2] val underlying: Pull[F,
           run(this).start >> run(that).start >> waitForBoth.start
         Stream.bracket(setup)(wfb => signalStop >> F.rethrow(wfb.joinWith(F.pure(Right(()))))) >>
           output.stream.flatten
-          .interruptWhen(stop)
+            .interruptWhen(stop)
       }
     }
 
