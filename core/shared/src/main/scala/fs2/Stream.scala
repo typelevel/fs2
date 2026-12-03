@@ -2090,20 +2090,20 @@ final class Stream[+F[_], +O] private[fs2] (private[fs2] val underlying: Pull[F,
               }
           }
 
-        val waitForBoth: F2[Unit] = bothStates.discrete
+        val waitForBoth: F2[Either[Throwable, Unit]] = bothStates.discrete
           .collect(bothStopped)
           .head
-          .rethrow
           .compile
-          .drain
+          .lastOrError
           .guarantee(output.close.void)
 
         // There is no need to clean up these fibers. If the downstream is cancelled,
         // both streams will stop gracefully and the fibers will complete.
-        val setup: F2[Fiber[F2, Throwable, Unit]] =
+        val setup: F2[Fiber[F2, Throwable, Either[Throwable, Unit]]] =
           run(this).start >> run(that).start >> waitForBoth.start
-        Stream.bracket(setup)(wfb => signalStop >> wfb.joinWithUnit) >> output.stream.flatten
-          .interruptWhen(stop)
+        Stream.bracket(setup)(wfb => signalStop >> F.rethrow(wfb.joinWith(F.pure(Right(()))))) >>
+          output.stream.flatten
+            .interruptWhen(stop)
       }
     }
 
