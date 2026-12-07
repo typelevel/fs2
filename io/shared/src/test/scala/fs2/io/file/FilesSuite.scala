@@ -202,6 +202,122 @@ class FilesSuite extends Fs2Suite with BaseFileSuite {
     }
   }
 
+  group("append") {
+    def writeString(path: Path, s: String, flags: Flags): IO[Unit] =
+      Stream.emit(s).covary[IO].through(Files[IO].writeUtf8(path, flags)).compile.drain
+
+    def readString(path: Path): IO[String] =
+      Files[IO].readUtf8(path).compile.string
+
+    def readBytes(path: Path): IO[Chunk[Byte]] =
+      Files[IO].readAll(path).compile.to(Chunk)
+
+    // Deterministic, position-dependent content so misplaced bytes are detected.
+    def pattern(n: Int, salt: Int): Chunk[Byte] =
+      Chunk.array(Array.tabulate(n)(i => ((i * 31 + salt) % 251).toByte))
+
+    test("appends to an existing file") {
+      tempFile.use { path =>
+        writeString(path, "Existing content\n", Flags.Write) >>
+          writeString(path, "New content\n", Flags.Append) >>
+          readString(path).assertEquals("Existing content\nNew content\n")
+      }
+    }
+
+    test("creates a nonexistent file") {
+      tempDirectory.use { dir =>
+        val path = dir / "created-by-append.txt"
+        Files[IO].exists(path).assertEquals(false) >>
+          writeString(path, "New content\n", Flags.Append) >>
+          readString(path).assertEquals("New content\n")
+      }
+    }
+
+    test("appends multiple chunks of different sizes in order") {
+      val sizes = List(1, 7, 0, 4096, 3, 65536 + 5, 2)
+      val chunks = sizes.zipWithIndex.map { case (n, i) => pattern(n, i) }
+      val initial = pattern(10, 99)
+      tempFile.use { path =>
+        Stream.chunk(initial).through(Files[IO].writeAll(path)).compile.drain >>
+          Stream
+            .emits(chunks)
+            .flatMap(Stream.chunk(_))
+            .through(Files[IO].writeAll(path, Flags.Append))
+            .compile
+            .drain >>
+          readBytes(path).map { actual =>
+            assertEquals(
+              actual.toList,
+              (initial :: chunks).foldLeft(Chunk.empty[Byte])(_ ++ _).toList
+            )
+          }
+      }
+    }
+
+    test("repeated open-append-close cycles neither overwrite nor lose data") {
+      val lines = (1 to 25).toList.map(i => s"line-$i\n")
+      tempFile.use { path =>
+        writeString(path, "header\n", Flags.Write) >>
+          lines.traverse_(line => writeString(path, line, Flags.Append)) >>
+          readString(path).assertEquals(("header\n" :: lines).mkString)
+      }
+    }
+
+    test("large append spanning many chunks and writes") {
+      val initial = pattern(1000, 1)
+      val large = pattern(5 * 1024 * 1024 + 123, 2)
+      tempFile.use { path =>
+        Stream.chunk(initial).through(Files[IO].writeAll(path)).compile.drain >>
+          Stream
+            .chunk(large)
+            .chunkLimit(64 * 1024)
+            .flatMap(Stream.chunk(_))
+            .through(Files[IO].writeAll(path, Flags.Append))
+            .compile
+            .drain >>
+          Files[IO].size(path).assertEquals((initial.size + large.size).toLong) >>
+          readBytes(path).map(actual => assert(actual == initial ++ large))
+      }
+    }
+
+    test("non-append writes still truncate and overwrite") {
+      tempFile.use { path =>
+        writeString(path, "a much longer original content", Flags.Write) >>
+          writeString(path, "short", Flags.Write) >>
+          readString(path).assertEquals("short")
+      }
+    }
+
+    test("append write cursor offset starts at file size and tracks bytes written") {
+      tempFile.use { path =>
+        writeString(path, "12345", Flags.Write) >>
+          Files[IO]
+            .writeCursor(path, Flags.Append)
+            .use { c =>
+              IO(assertEquals(c.offset, 5L)) >>
+                c.write(Chunk.array("678".getBytes("UTF-8"))).map(_.offset)
+            }
+            .assertEquals(8L) >>
+          readString(path).assertEquals("12345678")
+      }
+    }
+
+    test("errors from the source stream propagate and written data is kept once") {
+      val boom = new RuntimeException("boom")
+      tempFile.use { path =>
+        writeString(path, "start\n", Flags.Write) >>
+          (Stream.emit("partial\n").covary[IO] ++ Stream.raiseError[IO](boom))
+            .through(Files[IO].writeUtf8(path, Flags.Append))
+            .compile
+            .drain
+            .intercept[RuntimeException]
+            .map(e => assert(e eq boom)) >>
+          writeString(path, "after\n", Flags.Append) >>
+          readString(path).assertEquals("start\npartial\nafter\n")
+      }
+    }
+  }
+
   group("tail") {
     test("keeps reading a file as it is appended") {
       Stream

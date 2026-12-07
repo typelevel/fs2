@@ -318,27 +318,50 @@ private[file] trait FilesCompanionPlatform {
         ()
       }
 
-    def open(path: Path, flags: Flags): Resource[F, FileHandle[F]] =
+    def open(path: Path, flags: Flags): Resource[F, FileHandle[F]] = {
+      // Remember append mode so that WriteCursor uses sequential writes instead of
+      // positional writes, whose behaviour on append-mode files is platform specific.
+      val appendMode = flags.contains(Flag.Append)
       openFileChannel(
-        Sync[F].blocking(FileChannel.open(path.toNioPath, flags.value.map(_.option): _*))
+        Sync[F].blocking(FileChannel.open(path.toNioPath, flags.value.map(_.option): _*)),
+        appendMode
       ).recoverWith { case unsupportedOperationException: UnsupportedOperationException =>
         // not all file systems support file channels
         openSeekableByteChannel(
           Sync[F].blocking(JFiles.newByteChannel(path.toNioPath, flags.value.map(_.option): _*)),
-          unsupportedOperationException
+          unsupportedOperationException,
+          appendMode
         )
       }
+    }
 
     def openFileChannel(channel: F[FileChannel]): Resource[F, FileHandle[F]] =
-      Resource.make(channel)(ch => Sync[F].blocking(ch.close())).map(ch => FileHandle.make(ch))
+      openFileChannel(channel, appendMode = false)
+
+    private def openFileChannel(
+        channel: F[FileChannel],
+        appendMode: Boolean
+    ): Resource[F, FileHandle[F]] =
+      Resource
+        .make(channel)(ch => Sync[F].blocking(ch.close()))
+        .map(ch => FileHandle.make(ch, appendMode))
 
     def openSeekableByteChannel(
         channel: F[SeekableByteChannel],
         unsupportedOperationException: => Throwable
     ): Resource[F, FileHandle[F]] =
+      openSeekableByteChannel(channel, unsupportedOperationException, appendMode = false)
+
+    private def openSeekableByteChannel(
+        channel: F[SeekableByteChannel],
+        unsupportedOperationException: => Throwable,
+        appendMode: Boolean
+    ): Resource[F, FileHandle[F]] =
       Resource
         .make(channel)(ch => Sync[F].blocking(ch.close()))
-        .map(ch => FileHandle.makeFromSeekableByteChannel(ch, unsupportedOperationException))
+        .map(ch =>
+          FileHandle.makeFromSeekableByteChannel(ch, unsupportedOperationException, appendMode)
+        )
 
     def realPath(path: Path): F[Path] =
       Sync[F].blocking(Path.fromNioPath(path.toNioPath.toRealPath()))

@@ -67,8 +67,17 @@ private[file] trait FileHandlePlatform[F[_]] {
 
 }
 
-private[io] final class SyncFileHandle[F[_]](val chan: FileChannel)(implicit F: Sync[F])
+/** @param appendMode whether `chan` was opened with `StandardOpenOption.APPEND`, in which
+  * case writes made through a [[WriteCursor]] are sequential writes, placed at the end of
+  * the file by the channel.
+  */
+private[io] final class SyncFileHandle[F[_]](
+    val chan: FileChannel,
+    private[file] val appendMode: Boolean
+)(implicit F: Sync[F])
     extends FileHandle[F] {
+  def this(chan: FileChannel)(implicit F: Sync[F]) = this(chan, false)
+
   type Lock = FileLock
 
   override def force(metaData: Boolean): F[Unit] =
@@ -106,6 +115,10 @@ private[io] final class SyncFileHandle[F[_]](val chan: FileChannel)(implicit F: 
 
   override def write(bytes: Chunk[Byte], offset: Long): F[Int] =
     F.blocking(chan.write(bytes.toByteBuffer, offset))
+
+  override private[file] def writeForCursor(bytes: Chunk[Byte], offset: Long): F[Int] =
+    if (appendMode) F.blocking(chan.write(bytes.toByteBuffer))
+    else write(bytes, offset)
 }
 
 private[file] trait FileHandleCompanionPlatform {
@@ -121,12 +134,28 @@ private[file] trait FileHandleCompanionPlatform {
   private[file] def make[F[_]](
       chan: FileChannel
   )(implicit F: Sync[F]): FileHandle[F] =
-    new SyncFileHandle[F](chan)
+    make(chan, appendMode = false)
+
+  /** Creates a `SyncFileHandle[F]` from a `java.nio.channels.FileChannel` that was opened
+    * with (`appendMode = true`) or without `StandardOpenOption.APPEND`.
+    */
+  private[file] def make[F[_]](
+      chan: FileChannel,
+      appendMode: Boolean
+  )(implicit F: Sync[F]): FileHandle[F] =
+    new SyncFileHandle[F](chan, appendMode)
 
   /** Creates a `FileHandle[F]` from a `java.nio.channels.SeekableByteChannel`. Because a `SeekableByteChannel` doesn't provide all the functionalities required by `FileHandle` some features like locking will be unavailable. */
   private[file] def makeFromSeekableByteChannel[F[_]](
       chan: SeekableByteChannel,
       unsupportedOperationException: => Throwable
+  )(implicit F: Sync[F]): FileHandle[F] =
+    makeFromSeekableByteChannel(chan, unsupportedOperationException, appendMode = false)
+
+  private[file] def makeFromSeekableByteChannel[F[_]](
+      chan: SeekableByteChannel,
+      unsupportedOperationException: => Throwable,
+      appendMode: Boolean
   )(implicit F: Sync[F]): FileHandle[F] =
     new FileHandle[F] {
       type Lock = Unit
@@ -176,5 +205,9 @@ private[file] trait FileHandleCompanionPlatform {
             chan.write(bytes.toByteBuffer)
           }
         }
+
+      override private[file] def writeForCursor(bytes: Chunk[Byte], offset: Long): F[Int] =
+        if (appendMode) F.blocking(chan.synchronized(chan.write(bytes.toByteBuffer)))
+        else write(bytes, offset)
     }
 }
