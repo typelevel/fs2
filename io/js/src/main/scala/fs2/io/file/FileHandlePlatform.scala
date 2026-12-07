@@ -70,6 +70,11 @@ private[file] trait FileHandleCompanionPlatform {
         F.fromPromise(F.delay(fd.truncate(size.toDouble)))
           .adaptError { case IOException(ex) => ex }
 
+      // Note: Node.js currently ignores a `bigint` position in the callback form of
+      // `fs.write` and writes at the current file position, which is why append-mode
+      // WriteCursors on Scala.js already append. If the position is ever passed so that it
+      // is honoured, override `writeForCursor` for append-mode handles as the JVM and
+      // Native implementations do, or appends will become positional writes.
       override def write(bytes: Chunk[Byte], offset: Long): F[Int] =
         F.async_[Int] { cb =>
           facade.fs.write(

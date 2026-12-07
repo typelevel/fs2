@@ -31,10 +31,19 @@ import cats.syntax.all._
   *
   * This encapsulates the pattern of incrementally writing bytes in to a file,
   * a chunk at a time. Convenience methods are provided for working with pulls.
+  *
+  * If the file was opened by `Files[F].open` in append mode (`Flags.Append`), each write is
+  * placed at the current end of the file, and `offset` only tracks the starting size of the
+  * file plus the number of bytes written so far by this cursor. It does not account for
+  * bytes appended by other writers.
   */
 final case class WriteCursor[F[_]](file: FileHandle[F], offset: Long) {
 
-  /** Returns a new cursor with the offset adjusted to the specified position. */
+  /** Returns a new cursor with the offset adjusted to the specified position.
+    *
+    * For a file opened by `Files[F].open` in append mode, the offset does not position
+    * writes, so seeking has no effect on where subsequent writes are placed.
+    */
   def seek(position: Long): WriteCursor[F] = WriteCursor(file, position)
 
   /** Writes a single chunk to the underlying file handle, returning a new cursor
@@ -49,7 +58,7 @@ final case class WriteCursor[F[_]](file: FileHandle[F], offset: Long) {
     write_(bytes, Pull.functionKInstance)
 
   private def write_[G[_]: Monad](bytes: Chunk[Byte], u: F ~> G): G[WriteCursor[F]] =
-    u(file.write(bytes, offset)).flatMap { written =>
+    u(file.writeForCursor(bytes, offset)).flatMap { written =>
       val next = WriteCursor(file, offset + written)
       if (written == bytes.size) next.pure[G]
       else next.write_(bytes.drop(written), u)

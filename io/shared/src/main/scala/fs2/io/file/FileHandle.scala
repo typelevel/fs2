@@ -55,6 +55,27 @@ trait FileHandle[F[_]] extends FileHandlePlatform[F] {
     * @return the number of bytes written.
     */
   def write(bytes: Chunk[Byte], offset: Long): F[Int]
+
+  /** Writes the specified bytes on behalf of a [[WriteCursor]] positioned at `offset`.
+    *
+    * By default this is the positional [[write]]. On the JVM and Scala Native, file handles
+    * opened by `Files[F].open` with [[Flag.Append]] override it to perform a sequential
+    * write: the underlying append-mode channel places the bytes at the end of the file, and
+    * `offset` is not used to position the write. (On the JVM this is the operating system's
+    * `O_APPEND` behaviour; Scala Native emulates append mode by seeking to the end of the
+    * file before writing.)
+    *
+    * A positional write on a file opened in append mode has platform-specific behaviour:
+    * Linux with glibc ignores the offset and appends, whereas macOS, and Linux with
+    * musl >= 1.2.6, honour the offset (overwriting data appended by other writers since the
+    * offset was computed) or fail when the kernel cannot honour it.
+    *
+    * File handles not created by `Files[F].open` (for example via `Files[F].openFileChannel`
+    * or a user-defined `FileHandle`) keep the positional default, because whether a
+    * `FileChannel` was opened in append mode cannot be determined from the channel.
+    */
+  private[file] def writeForCursor(bytes: Chunk[Byte], offset: Long): F[Int] =
+    write(bytes, offset)
 }
 
 object FileHandle extends FileHandleCompanionPlatform
