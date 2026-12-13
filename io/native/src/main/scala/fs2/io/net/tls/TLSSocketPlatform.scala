@@ -38,18 +38,29 @@ private[tls] trait TLSSocketCompanionPlatform { self: TLSSocket.type =>
       socket: Socket[F],
       connection: S2nConnection[F]
   ): Resource[F, TLSSocket[F]] =
-    Resource.eval(mk(socket, connection)) <*
-      Resource.makeFull[F, Unit](poll => poll(connection.handshake))(_ =>
-        connection.shutdown.attempt.void
-      )
+    Resource.eval(Mutex[F]).flatMap { writeMutex =>
+      Resource.eval(mk(socket, connection, writeMutex)) <*
+        Resource.makeFull[F, Unit](poll => poll(connection.handshake))(_ =>
+          // s2n allows one sender at a time, so wait for any write in progress, including an open
+          // writeIncremental stream
+          // See https://github.com/aws/s2n-tls/blob/v1.7.12/docs/usage-guide/topics/ch07-io.md#L109-L112
+          writeMutex.lock.surround(connection.shutdown).attempt.void
+        )
+    }
 
   def mk[F[_]](
       socket: Socket[F],
       connection: S2nConnection[F]
   )(implicit F: Async[F]): F[TLSSocket[F]] =
+    Mutex[F].flatMap(mk(socket, connection, _))
+
+  private def mk[F[_]](
+      socket: Socket[F],
+      connection: S2nConnection[F],
+      writeMutex: Mutex[F]
+  )(implicit F: Async[F]): F[TLSSocket[F]] =
     for {
       readMutex <- Mutex[F]
-      writeMutex <- Mutex[F]
     } yield new UnsealedTLSSocket[F] {
       def write(bytes: Chunk[Byte]): F[Unit] =
         writeMutex.lock.surround(connection.write(bytes).compile.drain)
