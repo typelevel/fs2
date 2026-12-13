@@ -117,18 +117,18 @@ private final class FdPollingSocket[F[_]: LiftIO] private (
 
   def write(bytes: Chunk[Byte]): F[Unit] = writeIncremental(bytes).compile.drain
 
+  /** Doesn't wait for writability: returns -1 if not writable. */
+  private def writeNow(buf: Array[Byte], offset: Int, length: Int): Int =
+    if (LinktimeInfo.isLinux)
+      guardSSize(send(fd, buf.atUnsafe(offset), length.toUSize, MSG_NOSIGNAL)).toInt
+    else
+      guard(unistd.write(fd, buf.atUnsafe(offset), length.toUSize))
+
   override def writeIncremental(bytes: Chunk[Byte]): Stream[F, Int] = {
     val Chunk.ArraySlice(buf, offset, length) = bytes.toArraySlice
 
     def writeNext(pos: Int): IO[Either[Int, Int]] =
-      IO {
-        if (LinktimeInfo.isLinux)
-          guardSSize(
-            send(fd, buf.atUnsafe(offset + pos), (length - pos).toUSize, MSG_NOSIGNAL)
-          ).toInt
-        else
-          guard(unistd.write(fd, buf.atUnsafe(offset + pos), (length - pos).toUSize))
-      }.map { wrote =>
+      IO(writeNow(buf, offset + pos, length - pos)).map { wrote =>
         if (wrote >= 0)
           Right(wrote)
         else
@@ -150,6 +150,25 @@ private final class FdPollingSocket[F[_]: LiftIO] private (
     writeAll(0).stream
   }
 
+  /** Unlike `writeIncremental`, which reports each write after it happens (so a cancel in between
+    * loses the report), each `send(2)` and its `out.advance` are one synchronous step, cancelable
+    * only while waiting for writability. So however this ends, `out` holds exactly the unsent
+    * bytes. Relies on `pollWriteRec` running each step on this fiber.
+    */
+  private[net] def writeExactly(out: Outgoing): F[Unit] =
+    handle
+      .pollWriteRec(()) { _ =>
+        IO {
+          var writable = true
+          while (writable && out.length > 0) {
+            val wrote = writeNow(out.array, out.offset, out.length)
+            if (wrote >= 0) out.advance(wrote) else writable = false
+          }
+          if (writable) Right(()) else Left(())
+        }
+      }
+      .to
+
   def writes: Pipe[F, Byte, Nothing] = _.chunks.foreach(write(_))
 
   def getOption[A](key: SocketOption.Key[A]) =
@@ -162,6 +181,15 @@ private final class FdPollingSocket[F[_]: LiftIO] private (
 }
 
 private object FdPollingSocket {
+
+  /** Bytes to write, with a position `writeExactly` advances as it writes. */
+  private[net] trait Outgoing {
+    def array: Array[Byte]
+    def offset: Int
+    def length: Int
+    def advance(written: Int): Unit
+  }
+
   private final val DefaultReadSize = 8192
 
   /** Upper bound on the size of a scratch buffer. Each thread keeps its buffer for as long as it

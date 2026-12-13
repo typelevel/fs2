@@ -196,6 +196,9 @@ ThisBuild / mimaBinaryIssueFilters ++= Seq(
   ProblemFilters.exclude[DirectMissingMethodProblem](
     "fs2.io.net.tls.S2nConnection#RecvCallbackContext.readBuffer"
   ),
+  // private
+  ProblemFilters.exclude[MissingClassProblem]("fs2.io.net.tls.S2nConnection$SendCallbackContext"),
+  ProblemFilters.exclude[MissingClassProblem]("fs2.io.net.tls.S2nConnection$SendCallbackContext$"),
   ProblemFilters.exclude[DirectMissingMethodProblem]("fs2.io.package.readBytesFromInputStream"),
   ProblemFilters.exclude[DirectMissingMethodProblem]("fs2.io.package.readInputStreamGeneric"),
   ProblemFilters.exclude[DirectMissingMethodProblem]("fs2.io.package.<clinit>"),

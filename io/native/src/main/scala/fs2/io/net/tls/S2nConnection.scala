@@ -24,13 +24,14 @@ package io.net
 package tls
 
 import cats.effect.kernel.Async
+import cats.effect.kernel.Poll
 import cats.effect.kernel.Resource
+import cats.effect.std.Supervisor
 import cats.effect.syntax.all._
 import cats.syntax.all._
 import fs2.io.internal.ResizableBuffer
 import scodec.bits.ByteVector
 
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import scala.concurrent.duration._
 import scala.scalanative.libc
@@ -104,23 +105,67 @@ private[tls] object S2nConnection {
         }
       }
 
-      sendAvailable <- F.delay(new AtomicBoolean(true)).toResource
-      writeTasks <- F.delay(new AtomicReference[F[Unit]](F.unit)).toResource
+      // So no socket write outlives the connection, e.g. after a canceled handshake
+      socketWrites <- Supervisor[F](await = false)
+      sendBuffer <- F.delay(new SendBuffer).toResource
+      // A socket write later operations must wait for. Its failure is kept, as the peer can't
+      // decrypt anything after a lost record
+      lastSend <- F.delay(new AtomicReference[F[Unit]](F.unit)).toResource
       _ <- Resource.eval {
         F.delay {
-          val ctx = SendCallbackContext(sendAvailable, writeTasks, socket, F)
-          guard_(s2n_connection_set_send_ctx(conn, toPtr_(ctx)))
-          guard_(s2n_connection_set_send_cb(conn, sendCallback[F](_, _, _)))
-          gcRoot.add(ctx)
+          guard_(s2n_connection_set_send_ctx(conn, toPtr_(sendBuffer)))
+          guard_(s2n_connection_set_send_cb(conn, sendCallback(_, _, _)))
+          gcRoot.add(sendBuffer)
         }
       }
 
     } yield new S2nConnection[F] {
 
+      private val exactSocket = S2nConnection.exactSocket(socket)
+
+      // s2n counts encrypted bytes as sent, so they must reach the socket exactly once even if the
+      // caller is canceled. Canceling stops the wait, not the write.
+      // See https://github.com/aws/s2n-tls/blob/v1.7.12/api/s2n.h#L1878-L1879
+      private val flush: F[Unit] =
+        F.uncancelable { poll =>
+          F.delay(lastSend.get).flatMap { last =>
+            poll(last) *> F.delay(lastSend.compareAndSet(last, F.unit))
+          } *> sendBuffered(poll)
+        }
+
+      // Call inside uncancelable, once the previous socket write has finished
+      private def sendBuffered(poll: Poll[F]): F[Unit] =
+        exactSocket match {
+          // No fiber per write: a cancel leaves exactly the unsent bytes, for a background write
+          case Some(fdSocket) =>
+            F.delay(sendBuffer.isEmpty).flatMap { empty =>
+              if (empty) F.unit
+              else
+                poll(fdSocket.writeExactly(sendBuffer))
+                  .onCancel(startSocketWrite.void)
+                  .onError { case e => F.delay(lastSend.set(F.raiseError(e))) }
+            }
+          // Other sockets report progress only after writing, so a cancel could lose it. Write on
+          // a fiber the cancel doesn't reach instead.
+          case None =>
+            startSocketWrite.flatMap(poll(_))
+        }
+
+      private val startSocketWrite: F[F[Unit]] =
+        F.delay(sendBuffer.takeAll()).flatMap { bytes =>
+          if (bytes.isEmpty) F.pure(F.unit)
+          else
+            socketWrites.supervise(socket.write(bytes)).flatMap { fiber =>
+              val await = fiber.joinWith(
+                F.raiseError(new SSLException("Cannot write, as the connection was released"))
+              )
+              F.delay(lastSend.set(await)).as(await)
+            }
+        }
+
       def handshake =
         F.delay {
           readTasks.set(F.unit)
-          writeTasks.set(F.unit)
           privateKeyTasks.set(F.unit)
           privateKeyCleanupTasks.set(F.unit)
           val blocked = stackalloc[s2n_blocked_status]()
@@ -130,9 +175,8 @@ private[tls] object S2nConnection {
           blindingSleep.whenA(oc.isError)
         }.productL {
           val reads = F.delay(readTasks.get).flatten
-          val writes = F.delay(writeTasks.get).flatten
           val pkeyOps = F.delay(privateKeyTasks.get).flatten
-          reads.both(writes).both(pkeyOps)
+          reads.both(flush).both(pkeyOps)
         }.guarantee {
           F.delay(privateKeyCleanupTasks.get).flatten
         }.iterateUntil(_.toInt == S2N_NOT_BLOCKED) *>
@@ -169,22 +213,29 @@ private[tls] object S2nConnection {
       def write(bytes: Chunk[Byte]): Stream[F, Int] = {
         val Chunk.ArraySlice(buf, offset, n) = bytes.toArraySlice
 
-        def go(i: Int): Pull[F, Int, Unit] =
+        // A canceled write still sends the slices already encrypted, so the peer gets a prefix
+        def go(i: Int): Pull[F, Int, Unit] = {
+          val len = Math.min(n - i, MaxSlice)
           Pull
             .eval {
-              F.delay {
-                writeTasks.set(F.unit)
-                val blocked = stackalloc[s2n_blocked_status]()
-                val wrote =
-                  guard(s2n_send(conn, buf.atUnsafe(offset + i), (n - i).toCSSize, blocked))
-                (!blocked, Math.max(wrote, 0))
-              }.productL(F.delay(writeTasks.get).flatten)
+              // Uncancelable until the socket write starts, so a cancel can't strand a slice
+              flush *> F.uncancelable { poll =>
+                F.delay {
+                  val blocked = stackalloc[s2n_blocked_status]()
+                  val wrote =
+                    guard(s2n_send(conn, buf.atUnsafe(offset + i), len.toCSSize, blocked))
+                  // The send callback accepts every record, so s2n never stops partway
+                  if (wrote < len)
+                    throw new SSLException(s"s2n sent $wrote of $len bytes")
+                  wrote
+                } <* sendBuffered(poll)
+              }
             }
-            .flatMap { case (blocked, wrote) =>
+            .flatMap { wrote =>
               val total = i + wrote
-              Pull
-                .output1(wrote) >> go(total).unlessA(blocked.toInt == S2N_NOT_BLOCKED && total >= n)
+              Pull.output1(wrote) >> go(total).unlessA(total >= n)
             }
+        }
 
         go(0).stream
       }
@@ -192,7 +243,6 @@ private[tls] object S2nConnection {
       def shutdown =
         F.delay {
           readTasks.set(F.unit)
-          writeTasks.set(F.unit)
           val blocked = stackalloc[s2n_blocked_status]()
           guard_(s2n_shutdown(conn, blocked))
           !blocked
@@ -200,8 +250,7 @@ private[tls] object S2nConnection {
           blindingSleep.whenA(oc.isError)
         }.productL {
           val reads = F.delay(readTasks.get).flatten
-          val writes = F.delay(writeTasks.get).flatten
-          reads.both(writes)
+          reads.both(flush)
         }.iterateUntil(_.toInt == S2N_NOT_BLOCKED)
           .void
 
@@ -279,28 +328,72 @@ private[tls] object S2nConnection {
     }
   }
 
-  private final case class SendCallbackContext[F[_]](
-      sendAvailable: AtomicBoolean,
-      writeTasks: AtomicReference[F[Unit]],
-      socket: Socket[F],
-      async: Async[F]
-  )
+  // Bounds the send buffer
+  private final val MaxSlice = 64 * 1024
 
-  private def sendCallback[F[_]](ioContext: Ptr[Byte], buf: Ptr[Byte], len: CUnsignedInt): CInt = {
-    val ctx = fromPtr[SendCallbackContext[F]](ioContext)
-    import ctx._
-    implicit val F = async
+  // So an idle connection doesn't keep a large buffer from its last write
+  private final val MaxKeptBuffer = 4 * 1024
 
-    if (sendAvailable.getAndSet(false)) {
-      val writeTask =
-        socket.write(Chunk.byteVector(ByteVector.fromPtr(buf, len.toLong))) *>
-          F.delay(sendAvailable.set(true))
-      writeTasks.getAndUpdate(_ *> writeTask)
-      len.toInt
-    } else {
-      libc.errno.errno = posix.errno.EWOULDBLOCK
-      S2N_FAILURE
+  // Unsynchronized, as only one operation uses it at a time: the handshake, then the holder of
+  // the TLS socket's write mutex. s2n_recv never sends, and background writes take the bytes out.
+  private final class SendBuffer extends FdPollingSocket.Outgoing {
+    private[this] var bytes: Array[Byte] = null
+    private[this] var start = 0
+    private[this] var end = 0
+
+    def array: Array[Byte] = bytes
+    def offset: Int = start
+    def length: Int = end - start
+    def isEmpty: Boolean = start == end
+
+    def append(ptr: Ptr[Byte], len: Int): Unit = {
+      if (bytes eq null)
+        bytes = new Array[Byte](Math.max(len, 1024))
+      else if (end + len > bytes.length) {
+        val grown = new Array[Byte](Math.max(bytes.length * 2, length + len))
+        System.arraycopy(bytes, start, grown, 0, length)
+        bytes = grown
+        end = length
+        start = 0
+      }
+      libc.string.memcpy(bytes.atUnsafe(0) + end.toLong, ptr, len.toCSize)
+      end += len
     }
+
+    def advance(written: Int): Unit = {
+      start += written
+      if (start == end) {
+        if (bytes.length > MaxKeptBuffer) bytes = null
+        start = 0
+        end = 0
+      }
+    }
+
+    // Hands over the array rather than copying it
+    def takeAll(): Chunk[Byte] =
+      if (isEmpty) Chunk.empty
+      else {
+        val taken = Chunk.array(bytes, start, length)
+        bytes = null
+        start = 0
+        end = 0
+        taken
+      }
+  }
+
+  // Only FdPollingSocket can report exactly what it wrote. Wrappers, e.g. TLS in TLS, fall back.
+  private[tls] def exactSocket[F[_]](socket: Socket[F]): Option[FdPollingSocket[F]] =
+    socket match {
+      case fdSocket: FdPollingSocket[F] => Some(fdSocket)
+      case _                            => None
+    }
+
+  // Always accepts, so s2n_send never stops partway. s2n requires a send that did to be retried
+  // with the same data, which a canceled write never does, and would skip that much of the next.
+  // See https://github.com/aws/s2n-tls/blob/v1.7.12/docs/usage-guide/topics/ch07-io.md#L140-L143
+  private def sendCallback(ioContext: Ptr[Byte], buf: Ptr[Byte], len: CUnsignedInt): CInt = {
+    fromPtr[SendBuffer](ioContext).append(buf, len.toInt)
+    len.toInt
   }
 
 }
