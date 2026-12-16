@@ -38,6 +38,10 @@ import java.net.StandardSocketOptions
 import scala.scalanative.meta.LinktimeInfo
 import scala.scalanative.posix.errno.{ENOPROTOOPT, ENOTCONN, errno}
 import scala.scalanative.posix.netinet.in.IPPROTO_TCP
+import scala.scalanative.posix.netinet.in.IPPROTO_IP
+import scala.scalanative.posix.netinet.in.IPPROTO_IPV6
+import scala.scalanative.posix.netinet.in.IP_TOS
+import scala.scalanative.posix.netinet.in.IP_MULTICAST_IF
 import scala.scalanative.posix.netinet.tcp._
 import scala.scalanative.posix.string._
 import scala.scalanative.posix.unistd._
@@ -50,9 +54,23 @@ import scala.scalanative.posix.sys.un._
 import scala.scalanative.posix.sys.unOps._
 import scala.scalanative.unsafe._
 import scala.scalanative.unsigned._
-
+import scala.jdk.CollectionConverters._
+import java.net.Inet4Address
+import java.net.{NetworkInterface => JNetworkInterface}
 import NativeUtil._
 import syssocket._
+import Ipmulticast._
+import Ipmulticast.IP_MULTICAST_LOOP
+import IpmulticastOps._
+import com.comcast.ip4s.NetworkInterface
+import com.comcast.ip4s.Cidr
+import org.typelevel.scalaccompat.annotation._
+
+@nowarn212("cat=unused")
+@extern
+object NetIf {
+  def if_nametoindex(ifname: CString): CUnsignedInt = extern
+}
 
 private[io] object SocketHelpers {
 
@@ -64,7 +82,6 @@ private[io] object SocketHelpers {
             if (LinktimeInfo.isLinux)
               syssocket.SOCK_NONBLOCK
             else 0
-
           guard(socket(domain, `type` | SOCK_NONBLOCK, 0))
         }
       }(fd => F.delay(guard_(close(fd))))
@@ -88,6 +105,21 @@ private[io] object SocketHelpers {
       )
     )
 
+  def DatagramSupportedOptions[F[_]: Sync]: F[Set[SocketOption[?]]] =
+    Sync[F].pure(
+      Set(
+        StandardSocketOptions.SO_SNDBUF,
+        StandardSocketOptions.SO_RCVBUF,
+        StandardSocketOptions.SO_REUSEADDR,
+        StandardSocketOptions.SO_BROADCAST,
+        StandardSocketOptions.IP_TOS,
+        StandardSocketOptions.IP_MULTICAST_IF,
+        StandardSocketOptions.IP_MULTICAST_TTL,
+        StandardSocketOptions.IP_MULTICAST_LOOP,
+        StandardSocketOptions.SO_REUSEPORT
+      )
+    )
+
   def getOption[F[_]: Sync, A](fd: CInt, name: SocketOption[A]): F[Option[A]] = (name match {
     case StandardSocketOptions.SO_SNDBUF =>
       getOptionInt(fd, SO_SNDBUF)
@@ -105,6 +137,12 @@ private[io] object SocketHelpers {
       // linux kernel option: https://github.com/torvalds/linux/blob/master/include/uapi/linux/netfilter_ipv4.h#L52
       val SO_ORIGINAL_DST = 80
       getIpOptSocketAddress(fd, SO_ORIGINAL_DST)
+    case StandardSocketOptions.IP_MULTICAST_LOOP =>
+      getIpOptionBool(fd, IP_MULTICAST_LOOP)
+    case StandardSocketOptions.IP_TOS =>
+      getIpOptionInt(fd, IP_TOS)
+    case StandardSocketOptions.SO_BROADCAST =>
+      getOptionBool(fd, SO_BROADCAST)
     case _ => Sync[F].pure(None)
   }).asInstanceOf[F[Option[A]]]
 
@@ -137,6 +175,12 @@ private[io] object SocketHelpers {
         Some(toSocketAddress(sa, sa.sa_family.toInt).asIpUnsafe)
       }
     }
+
+  def getIpOptionInt[F[_]: Sync](fd: CInt, option: CInt): F[Option[Int]] =
+    getOptionImpl(fd, IPPROTO_IP, option)
+
+  def getIpOptionBool[F[_]: Sync](fd: CInt, option: CInt): F[Option[Boolean]] =
+    getIpOptionInt(fd, option).map(_.map(v => if (v == 0) false else true))
 
   def getOptionImpl[F[_]](fd: CInt, level: CInt, option: CInt)(implicit
       F: Sync[F]
@@ -198,8 +242,56 @@ private[io] object SocketHelpers {
         TCP_NODELAY,
         value.asInstanceOf[java.lang.Boolean]
       )
-    case _ => throw new IllegalArgumentException
+    case StandardSocketOptions.IP_MULTICAST_LOOP =>
+      setIpOption(fd, IP_MULTICAST_LOOP, if (value.asInstanceOf[Boolean]) 1 else 0)
+    case StandardSocketOptions.IP_TOS =>
+      setIpOption(fd, IP_TOS, value.asInstanceOf[Int])
+    case StandardSocketOptions.SO_BROADCAST =>
+      SocketHelpers.setOption(
+        fd,
+        SO_BROADCAST,
+        value.asInstanceOf[java.lang.Boolean]
+      )
+    case StandardSocketOptions.IP_MULTICAST_TTL =>
+      SocketHelpers.setIpOption(
+        fd,
+        IP_MULTICAST_TTL,
+        value.asInstanceOf[java.lang.Integer]
+      )
+    case StandardSocketOptions.IP_MULTICAST_IF =>
+      value match {
+        case nif: JNetworkInterface =>
+          val ifaceAddr = getFirstIpv4Address(nif).getOrElse(Ipv4Address.fromLong(0L))
+          val ans = SocketHelpers.setIpMulticastIfByAddress(fd, ifaceAddr)
+          ans
+        case other =>
+          throw new IllegalArgumentException(
+            s"Expected java.net.NetworkInterface for IP_MULTICAST_IF but got ${other.getClass}"
+          )
+      }
+    case _ =>
+      throw new IllegalArgumentException
   }
+
+  def setIpMulticastIfByAddress[F[_]: Sync](fd: CInt, interfaceAddr: Ipv4Address): F[Unit] =
+    Sync[F].delay {
+      val inAddr = stackalloc[in_addr]()
+      (!inAddr).s_addr = htonl(interfaceAddr.toLong.toUInt)
+      guard_(
+        setsockopt(
+          fd,
+          IPPROTO_IP,
+          IP_MULTICAST_IF,
+          inAddr.asInstanceOf[Ptr[Byte]],
+          sizeof[in_addr].toUInt
+        )
+      )
+    }
+
+  def getFirstIpv4Address(nif: JNetworkInterface): Option[Ipv4Address] =
+    nif.getInetAddresses.asScala.collectFirst { case inet4: Inet4Address =>
+      Ipv4Address.fromBytes(inet4.getAddress)
+    }.flatten
 
   def setOption[F[_]](fd: CInt, option: CInt, value: Boolean)(implicit F: Sync[F]): F[Unit] =
     setOptionImpl(fd, SOL_SOCKET, option, if (value) 1 else 0)
@@ -214,6 +306,9 @@ private[io] object SocketHelpers {
       option,
       if (value) 1 else 0
     )
+
+  def setIpOption[F[_]: Sync](fd: CInt, option: CInt, value: CInt): F[Unit] =
+    setOptionImpl(fd, IPPROTO_IP, option, value)
 
   def setOptionImpl[F[_]](fd: CInt, level: CInt, option: CInt, value: CInt)(implicit
       F: Sync[F]
@@ -408,4 +503,234 @@ private[io] object SocketHelpers {
     val path = fromCString(addr.sun_path.asInstanceOf[CString])
     UnixSocketAddress(path)
   }
+  private[this] def toIpmreq(
+      multiaddr: Ipv4Address,
+      address: Ipv4Address,
+      mreq: Ptr[ip_mreq]
+  ): Unit = {
+    mreq.imr_multiaddr.s_addr = htonl(multiaddr.toLong.toUInt)
+    mreq.imr_address.s_addr = htonl(address.toLong.toUInt)
+  }
+
+  private[this] def toIpmreq6(
+      multiaddr: Ipv6Address,
+      index: CInt,
+      mreq: Ptr[ipv6_mreq]
+  ): Unit = {
+    val bytes = multiaddr.toBytes
+    var i = 0
+    while (i < 16) {
+      mreq.at1.s6_addr(i) = bytes(i).toUByte
+      i += 1
+    }
+    mreq._2 = index.toUInt
+  }
+
+  private[this] def toIpmreqSource(
+      multiaddr: Ipv4Address,
+      interface: Ipv4Address,
+      sourceaddr: Ipv4Address,
+      mreq_source: Ptr[ip_mreq_source]
+  ): Unit = {
+    mreq_source.imr_multiaddr.s_addr = htonl(multiaddr.toLong.toUInt)
+    mreq_source.imr_interface.s_addr = htonl(interface.toLong.toUInt)
+    mreq_source.imr_sourceaddr.s_addr = htonl(sourceaddr.toLong.toUInt)
+  }
+
+  def ipv4AddressOf(interface: NetworkInterface): Option[Ipv4Address] =
+    interface.addresses.collectFirst { case Cidr(ipv4: Ipv4Address, _) =>
+      ipv4
+    }
+
+  def join(fd: CInt, group: IpAddress, interface: NetworkInterface): Unit =
+    group.fold(
+      _ =>
+        ipv4AddressOf(interface) match {
+          case Some(ifaceAddr) =>
+            setIpv4MulticastMembership(
+              fd,
+              group.asInstanceOf[Ipv4Address],
+              ifaceAddr,
+              IP_ADD_MEMBERSHIP
+            )
+          case None =>
+            throw new Exception("No IPv4Address found for Network Interface")
+        },
+      _ => {
+        val index = interfaceIndex(interface.name)
+        setIpv6MulticastGroup(
+          fd,
+          group.asInstanceOf[Ipv6Address],
+          index,
+          IPV6_ADD_MEMBERSHIP
+        )
+      }
+    )
+
+  def join(fd: CInt, group: IpAddress, interface: NetworkInterface, source: IpAddress): Unit =
+    group.fold(
+      _ =>
+        ipv4AddressOf(interface) match {
+          case Some(ifaceAddr) =>
+            setSourceSpecificGroup(
+              fd,
+              group.asInstanceOf[Ipv4Address],
+              ifaceAddr,
+              source.asInstanceOf[Ipv4Address],
+              IP_ADD_SOURCE_MEMBERSHIP
+            )
+          case None =>
+            throw new Exception("No IPv4Address found for Network Interface")
+        },
+      _ => throw new Exception("Source Specific Multicast not implemented for IPv6Address")
+    )
+
+  def drop(fd: CInt, group: IpAddress, interface: NetworkInterface): Unit =
+    group.fold(
+      _ =>
+        ipv4AddressOf(interface) match {
+          case Some(ifaceAddr) =>
+            setIpv4MulticastMembership(
+              fd,
+              group.asInstanceOf[Ipv4Address],
+              ifaceAddr,
+              IP_DROP_MEMBERSHIP
+            )
+          case None =>
+            throw new Exception("No IPv4Address found for Network Interface")
+        },
+      _ => {
+        val index = interfaceIndex(interface.name)
+        setIpv6MulticastGroup(
+          fd,
+          group.asInstanceOf[Ipv6Address],
+          index,
+          IPV6_DROP_MEMBERSHIP
+        )
+      }
+    )
+
+  def drop(fd: CInt, group: IpAddress, interface: NetworkInterface, source: IpAddress): Unit =
+    group.fold(
+      _ =>
+        ipv4AddressOf(interface) match {
+          case Some(ifaceAddr) =>
+            setSourceSpecificGroup(
+              fd,
+              group.asInstanceOf[Ipv4Address],
+              ifaceAddr,
+              source.asInstanceOf[Ipv4Address],
+              IP_DROP_SOURCE_MEMBERSHIP
+            )
+          case None =>
+            throw new Exception("No IPv4Address found for Network Interface")
+        },
+      _ => throw new Exception("Source Specific Multicast not implemented for IPv6Address")
+    )
+
+  def block(fd: CInt, group: IpAddress, interface: NetworkInterface, source: IpAddress): Unit =
+    group.fold(
+      _ =>
+        ipv4AddressOf(interface) match {
+          case Some(ifaceAddr) =>
+            setSourceSpecificGroup(
+              fd,
+              group.asInstanceOf[Ipv4Address],
+              ifaceAddr,
+              source.asInstanceOf[Ipv4Address],
+              IP_BLOCK_SOURCE
+            )
+          case None =>
+            throw new Exception("No IPv4Address found for Network Interface")
+        },
+      _ => throw new Exception("Block not implemented for IPv6Address")
+    )
+
+  def unblock(fd: CInt, group: IpAddress, interface: NetworkInterface, source: IpAddress): Unit =
+    group.fold(
+      _ =>
+        ipv4AddressOf(interface) match {
+          case Some(ifaceAddr) =>
+            setSourceSpecificGroup(
+              fd,
+              group.asInstanceOf[Ipv4Address],
+              ifaceAddr,
+              source.asInstanceOf[Ipv4Address],
+              IP_UNBLOCK_SOURCE
+            )
+          case None =>
+            throw new Exception("No IPv4Address found for Network Interface")
+        },
+      _ => throw new Exception("Unblock not implemented for IPv6Address")
+    )
+
+  private[io] def setIpv4MulticastMembership(
+      fd: CInt,
+      multiaddr: Ipv4Address,
+      interface: Ipv4Address,
+      option: CInt
+  ): Unit = {
+    val mreq = stackalloc[ip_mreq]()
+    toIpmreq(multiaddr, interface, mreq)
+    guard_(
+      setsockopt(
+        fd,
+        IPPROTO_IP,
+        option,
+        mreq.asInstanceOf[Ptr[Byte]],
+        sizeof[ip_mreq].toUInt
+      )
+    )
+  }
+
+  private[io] def setSourceSpecificGroup(
+      fd: CInt,
+      multiaddr: Ipv4Address,
+      interface: Ipv4Address,
+      imr_sourceaddr: Ipv4Address,
+      option: CInt
+  ): Unit = {
+    val mreq_source = stackalloc[ip_mreq_source]()
+    toIpmreqSource(multiaddr, interface, imr_sourceaddr, mreq_source)
+    guard_(
+      setsockopt(
+        fd,
+        IPPROTO_IP,
+        option,
+        mreq_source.asInstanceOf[Ptr[Byte]],
+        sizeof[ip_mreq].toUInt
+      )
+    )
+  }
+
+  private[io] def setIpv6MulticastGroup(
+      fd: CInt,
+      multiaddr: Ipv6Address,
+      index: CInt,
+      option: CInt
+  ): Unit = {
+    val mreq = stackalloc[ipv6_mreq]()
+    toIpmreq6(multiaddr, index, mreq)
+    guard_(
+      setsockopt(
+        fd,
+        IPPROTO_IPV6,
+        option,
+        mreq.asInstanceOf[Ptr[Byte]],
+        sizeof[ip_mreq].toUInt
+      )
+    )
+  }
+
+  def disconnectSockaddr[A](f: (Ptr[sockaddr], socklen_t) => A): A = {
+    val addr = stackalloc[sockaddr]()
+    for (i <- 0 until 14) addr._2(i) = 0
+    addr._1 = AF_UNSPEC.toUShort
+    f(addr, sizeof[sockaddr].toUInt)
+  }
+
+  def interfaceIndex(name: String): CInt = Zone.acquire { implicit x =>
+    NetIf.if_nametoindex(toCString(name)).toInt
+  }
+
 }
