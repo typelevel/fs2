@@ -33,9 +33,27 @@ import fs2.io.internal.syssocket.{bind => sbind}
 
 import scala.scalanative.posix.sys.socket.{bind => _, connect => _, accept => _, _}
 import fs2.io.internal.NativeUtil.guard_
+import java.net.StandardSocketOptions
+import scala.scalanative.meta.LinktimeInfo
 
 private final class FdPollingIpDatagramSocketsProvider[F[_]: Dns: LiftIO](implicit F: Async[F])
     extends IpDatagramSocketsProvider[F] {
+
+  // On BSD and macOS, SO_REUSEADDR alone does not let two UDP sockets share a port: that needs
+  // SO_REUSEPORT as well. The JDK sets both for datagram sockets (`NET_SetSockOpt` in
+  // `net_util_md.c`), so do the same to behave like the JVM.
+  private def setDatagramOption(fd: Int, so: SocketOption): F[Unit] =
+    SocketHelpers.setOption(fd, so.key, so.value) *> {
+      if (so.key == StandardSocketOptions.SO_REUSEADDR && isBsd)
+        SocketHelpers.setOption(
+          fd,
+          StandardSocketOptions.SO_REUSEPORT,
+          so.value.asInstanceOf[java.lang.Boolean]
+        )
+      else F.unit
+    }
+
+  private def isBsd: Boolean = LinktimeInfo.isMac || LinktimeInfo.isFreeBSD
 
   override def bindDatagramSocket(
       address: SocketAddress[Host],
@@ -45,7 +63,7 @@ private final class FdPollingIpDatagramSocketsProvider[F[_]: Dns: LiftIO](implic
     resolvedHost <- Resource.eval(address.host.resolve)
     ipv4 = resolvedHost.isInstanceOf[Ipv4Address]
     fd <- SocketHelpers.openNonBlocking(if (ipv4) AF_INET else AF_INET6, SOCK_DGRAM)
-    _ <- Resource.eval(options.traverse(so => SocketHelpers.setOption(fd, so.key, so.value)))
+    _ <- Resource.eval(options.traverse_(setDatagramOption(fd, _)))
     handle <- poller.registerFileDescriptor(fd, true, true).mapK(LiftIO.liftK)
     _ <- Resource.eval {
       F.delay {

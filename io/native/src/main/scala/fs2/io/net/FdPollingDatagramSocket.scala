@@ -102,7 +102,6 @@ private final class FdPollingDatagramSocket[F[_]: LiftIO] private (
           val family: Int =
             if (LinktimeInfo.isLinux) addrBytes(0) & 0xff
             else addrBytes(1) & 0xff
-          println("checking address 5")
           if (nBytes < 0) {
             val err = errno
             if (err == EAGAIN || err == EWOULDBLOCK) {

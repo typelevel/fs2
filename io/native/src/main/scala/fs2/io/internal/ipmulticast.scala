@@ -22,8 +22,7 @@
 package fs2.io.internal
 
 import scala.scalanative.unsafe._
-import netinetin.in_addr
-import netinetin.in6_addr
+import scala.scalanative.posix.netinet.in.in_addr
 import scala.scalanative.meta.LinktimeInfo
 
 private[io] object Ipmulticast {
@@ -77,10 +76,6 @@ private[io] object Ipmulticast {
     in_addr
   ]
 
-  type ipv6_mreq = CStruct2[
-    in6_addr,
-    CInt
-  ]
 }
 
 private[io] object IpmulticastOps {
@@ -102,14 +97,6 @@ private[io] object IpmulticastOps {
 
     def imr_sourceaddr: in_addr = mreq._3
     def imr_sourceaddr_=(imr_sourceaddr: in_addr): Unit = mreq._3 = imr_sourceaddr
-  }
-
-  implicit final class ipv6_mreqOps(val mreq: Ptr[ipv6_mreq]) extends AnyVal {
-    def ipv6mr_multiaddr: in6_addr = mreq._1
-    def ipv6mr_multiaddr_=(ipv6mr_multiaddr: in6_addr): Unit = mreq._1 = ipv6mr_multiaddr
-
-    def ipv6mr_ifindex: CInt = mreq._2
-    def ipv6mr_ifindex_=(ipv6mr_ifindex: CInt): Unit = mreq._2 = ipv6mr_ifindex
   }
 
 }

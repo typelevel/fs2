@@ -31,7 +31,29 @@ import com.comcast.ip4s._
 
 import scala.concurrent.duration._
 
-class UdpSuite extends Fs2Suite {
+object UdpSuite {
+
+  /** Tags tests that send multicast to the local network, which the macOS 15+ GitHub runners block
+    * (https://github.com/actions/runner-images/issues/10924), so the macOS CI job excludes them.
+    */
+  val Multicast = new munit.Tag("Multicast")
+}
+
+class IOUdpSuite extends UdpSuite {
+  protected override val network = Network[IO]
+}
+
+trait UdpSuite extends Fs2Suite with UdpSuitePlatform {
+  protected def network: Network[IO]
+
+  private def reuse(option: SocketOption) = {
+    val options = List(option)
+
+    network.bindDatagramSocket(options = options).use { socket1 =>
+      network.bindDatagramSocket(socket1.address, options).use_
+    }
+  }
+
   private def sendAndReceive(socket: DatagramSocket[IO], toSend: Datagram): IO[Datagram] =
     socket
       .write(toSend) >> socket.read.timeoutTo(1.second, IO.defer(sendAndReceive(socket, toSend)))
@@ -44,19 +66,15 @@ class UdpSuite extends Fs2Suite {
     test("echo one") {
       val msg = Chunk.array("Hello, world!".getBytes)
       Stream
-        .resource(Network[IO].bindDatagramSocket(SocketAddress.Wildcard))
+        .resource(network.bindDatagramSocket(SocketAddress.Wildcard))
         .flatMap { serverSocket =>
-          println("checking address 1")
           val serverAddress = SocketAddress(ip"127.0.0.1", serverSocket.address.asIpUnsafe.port)
-          println("checking address 2")
           val server = serverSocket.reads.foreach(packet => serverSocket.write(packet))
-          println("checking address 3")
           val client =
-            Stream.resource(Network[IO].bindDatagramSocket(SocketAddress.Wildcard)).evalMap {
+            Stream.resource(network.bindDatagramSocket(SocketAddress.Wildcard)).evalMap {
               clientSocket =>
                 sendAndReceive(clientSocket, Datagram(serverAddress, msg))
             }
-          println("checking address 4")
           client.concurrently(server)
         }
         .compile
@@ -75,11 +93,11 @@ class UdpSuite extends Fs2Suite {
         .sorted
 
       Stream
-        .resource(Network[IO].bindDatagramSocket())
+        .resource(network.bindDatagramSocket())
         .flatMap { serverSocket =>
           val serverAddress = SocketAddress(ip"127.0.0.1", serverSocket.address.asIpUnsafe.port)
           val server = serverSocket.reads.foreach(packet => serverSocket.write(packet))
-          val client = Stream.resource(Network[IO].bindDatagramSocket()).flatMap { clientSocket =>
+          val client = Stream.resource(network.bindDatagramSocket()).flatMap { clientSocket =>
             Stream
               .emits(msgs.map(msg => Datagram(serverAddress, msg)))
               .evalMap(msg => sendAndReceive(clientSocket, msg))
@@ -99,11 +117,11 @@ class UdpSuite extends Fs2Suite {
     test("echo connected") {
       val msg = Chunk.array("Hello, world!".getBytes)
       Stream
-        .resource(Network[IO].bindDatagramSocket())
+        .resource(network.bindDatagramSocket())
         .flatMap { serverSocket =>
           val serverAddress = serverSocket.address.asIpUnsafe
           val server = serverSocket.reads.foreach(packet => serverSocket.write(packet))
-          val client = Stream.resource(Network[IO].bindDatagramSocket()).evalMap { clientSocket =>
+          val client = Stream.resource(network.bindDatagramSocket()).evalMap { clientSocket =>
             clientSocket.connect(serverAddress) >> sendAndReceiveBytes(clientSocket, msg)
           }
           client.concurrently(server)
@@ -114,7 +132,7 @@ class UdpSuite extends Fs2Suite {
         .assertEquals(msg)
     }
 
-    test("multicast") {
+    test("multicast".tag(UdpSuite.Multicast)) {
       val group = mip"239.10.10.10"
       val groupJoin = MulticastJoin.asm(group)
       val msg = Chunk.array("Hello, world!".getBytes)

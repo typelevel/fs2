@@ -41,7 +41,6 @@ import scala.scalanative.posix.netinet.in.IPPROTO_TCP
 import scala.scalanative.posix.netinet.in.IPPROTO_IP
 import scala.scalanative.posix.netinet.in.IPPROTO_IPV6
 import scala.scalanative.posix.netinet.in.IP_TOS
-import scala.scalanative.posix.netinet.in.IP_MULTICAST_LOOP
 import scala.scalanative.posix.netinet.in.IP_MULTICAST_IF
 import scala.scalanative.posix.netinet.tcp._
 import scala.scalanative.posix.string._
@@ -59,13 +58,10 @@ import scala.jdk.CollectionConverters._
 import java.net.Inet4Address
 import java.net.{NetworkInterface => JNetworkInterface}
 import NativeUtil._
-import netinetin._
-import Ipmulticast._
-import IpmulticastOps._
-import netinetinOps._
 import syssocket._
-import sysun._
-import sysunOps._
+import Ipmulticast._
+import Ipmulticast.IP_MULTICAST_LOOP
+import IpmulticastOps._
 import com.comcast.ip4s.NetworkInterface
 import com.comcast.ip4s.Cidr
 import org.typelevel.scalaccompat.annotation._
@@ -137,6 +133,10 @@ private[io] object SocketHelpers {
       getOptionBool(fd, SO_KEEPALIVE)
     case StandardSocketOptions.TCP_NODELAY =>
       getTcpOptionBool(fd, TCP_NODELAY)
+    case fs2.io.net.SocketOption.OriginalDestination =>
+      // linux kernel option: https://github.com/torvalds/linux/blob/master/include/uapi/linux/netfilter_ipv4.h#L52
+      val SO_ORIGINAL_DST = 80
+      getIpOptSocketAddress(fd, SO_ORIGINAL_DST)
     case StandardSocketOptions.IP_MULTICAST_LOOP =>
       getIpOptionBool(fd, IP_MULTICAST_LOOP)
     case StandardSocketOptions.IP_TOS =>
@@ -157,6 +157,24 @@ private[io] object SocketHelpers {
 
   def getTcpOptionInt[F[_]: Sync](fd: CInt, option: CInt): F[Option[Int]] =
     getOptionImpl(fd, IPPROTO_TCP /* aka SOL_TCP */, option)
+
+  def getIpOptSocketAddress[F[_]](fd: CInt, option: CInt)(implicit
+      F: Sync[F]
+  ): F[Option[SocketAddress[IpAddress]]] =
+    F.delay {
+      val size = sizeOf[sockaddr_storage]
+      val ptr = stackalloc[Byte](size)
+      val szPtr = stackalloc[UInt]()
+      !szPtr = size.toUInt
+      val ret = guardMask(
+        getsockopt(fd, IPPROTO_IP, option, ptr, szPtr)
+      )(_ == ENOPROTOOPT)
+      if (ret == ENOPROTOOPT) None
+      else {
+        val sa = ptr.asInstanceOf[Ptr[sockaddr]]
+        Some(toSocketAddress(sa, sa.sa_family.toInt).asIpUnsafe)
+      }
+    }
 
   def getIpOptionInt[F[_]: Sync](fd: CInt, option: CInt): F[Option[Int]] =
     getOptionImpl(fd, IPPROTO_IP, option)
@@ -425,7 +443,7 @@ private[io] object SocketHelpers {
     val bytes = address.host.toBytes
     var i = 0
     while (i < 16) {
-      addr.sin6_addr.s6_addr(i) = bytes(i).toUByte
+      addr.at4.s6_addr(i) = bytes(i).toUByte
       i += 1
     }
   }
@@ -502,10 +520,10 @@ private[io] object SocketHelpers {
     val bytes = multiaddr.toBytes
     var i = 0
     while (i < 16) {
-      mreq.ipv6mr_multiaddr.s6_addr(i) = bytes(i).toUByte
+      mreq.at1.s6_addr(i) = bytes(i).toUByte
       i += 1
     }
-    mreq.ipv6mr_ifindex = index
+    mreq._2 = index.toUInt
   }
 
   private[this] def toIpmreqSource(
