@@ -22,7 +22,7 @@
 package fs2
 
 import scala.annotation.{nowarn, tailrec}
-import scala.concurrent.duration.FiniteDuration
+import scala.concurrent.duration._
 import scala.util.control.NonFatal
 
 import cats.{Applicative, Id, MonadError, ~>}
@@ -387,6 +387,13 @@ object Pull extends PullLowPriority {
   def sleep[F[_]](d: FiniteDuration)(implicit t: Temporal[F]): Pull[F, Nothing, Unit] =
     Pull.eval(t.sleep(d))
 
+  /** Creates a pull that waits for the duration `d`.
+    *
+    * If the duration is infinite, the pull will never complete.
+    */
+  def sleep[F[_]](d: Duration)(implicit t: Temporal[F]): Pull[F, Nothing, Unit] =
+    Pull.eval(t.sleep(d))
+
   /** Lifts the given output value `O` into a pull that performs no
     * effects, emits that single output in a singleton chunk, and always
     * terminates successfully with a unit result.
@@ -607,6 +614,18 @@ object Pull extends PullLowPriority {
       * `timeout` and the very first call to `uncons`.
       */
     def timeout(t: FiniteDuration): Pull[F, Nothing, Unit]
+
+    /** Asynchronously starts a timeout that will be received by
+      * `uncons` after `t`, and immediately returns.
+      *
+      * Equivalent to `timeout` for `FiniteDuration`s, except that an infinite
+      * duration is treated like a duration of 0: it will cancel a pending
+      * timeout but not start a new one.
+      */
+    def timeout(t: Duration): Pull[F, Nothing, Unit] = t match {
+      case fd: FiniteDuration => timeout(fd)
+      case _                  => timeout(Duration.Zero)
+    }
   }
 
   /** `Sync` instance for `Pull`. */

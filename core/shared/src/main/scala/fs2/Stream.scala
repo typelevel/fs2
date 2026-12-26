@@ -1612,6 +1612,17 @@ final class Stream[+F[_], +O] private[fs2] (private[fs2] val underlying: Pull[F,
       }
     }
 
+  /** For finite durations, equivalent to `groupWithin` for a `FiniteDuration`.
+    * For inifinite durations, reduces to [[chunkN]].
+    */
+  def groupWithin[F2[x] >: F[x]](
+      chunkSize: Int,
+      timeout: Duration
+  )(implicit F: Temporal[F2]): Stream[F2, Chunk[O]] = timeout match {
+    case fd: FiniteDuration => groupWithin[F2](chunkSize, fd)
+    case _                  => this.chunkN(chunkSize)
+  }
+
   /** If `this` terminates with `Stream.raiseError(e)`, invoke `h(e)`.
     *
     * @example {{{
@@ -1745,6 +1756,16 @@ final class Stream[+F[_], +O] private[fs2] (private[fs2] val underlying: Pull[F,
       duration: FiniteDuration
   ): Stream[F2, O] =
     interruptWhen[F2](Temporal[F2].sleep(duration).attempt)
+
+  /** Interrupts this stream after the specified duration has passed,
+    * or never if the duration is infinite.
+    */
+  def interruptAfter[F2[x] >: F[x]: Temporal](
+      duration: Duration
+  ): Stream[F2, O] = duration match {
+    case fd: FiniteDuration => interruptAfter[F2](fd)
+    case _                  => this
+  }
 
   /** Ties this stream to the given `haltWhenTrue` stream.
     * The resulting stream performs all the effects and emits all the outputs
@@ -2950,6 +2971,13 @@ final class Stream[+F[_], +O] private[fs2] (private[fs2] val underlying: Pull[F,
         .widen[Either[Throwable, Unit]]
     )
 
+  /** Fails this stream if it does not complete within `timeout`, or never if `timeout` is infinite.
+    */
+  def timeout[F2[x] >: F[x]: Temporal](duration: Duration): Stream[F2, O] = duration match {
+    case fd: FiniteDuration => timeout[F2](fd)
+    case _                  => this
+  }
+
   /** Fails this stream with a `TimeoutException` if it does not emit a new chunk within the
     *  given `timeout` after it is requested.
     */
@@ -2958,6 +2986,14 @@ final class Stream[+F[_], +O] private[fs2] (private[fs2] val underlying: Pull[F,
       timeout,
       Stream.raiseError[F2](new TimeoutException(s"Timed out waiting for pull after $timeout"))
     )
+
+  /** Fails this stream if it does not emit a new chunk within `timeout` after it is requested,
+    * or never if `timeout` is infinite.
+    */
+  def timeoutOnPull[F2[x] >: F[x]: Temporal](timeout: Duration): Stream[F2, O] = timeout match {
+    case fd: FiniteDuration => timeoutOnPull[F2](fd)
+    case _                  => this
+  }
 
   /** Stops pulling from this stream if it does not emit a new chunk within the
     *  given `timeout` after it is requested, and starts pulling from the `onTimeout` stream instead.
@@ -2976,6 +3012,18 @@ final class Stream[+F[_], +O] private[fs2] (private[fs2] val underlying: Pull[F,
       onTimeout: => Stream[F2, O2]
   ): Stream[F2, O2] =
     timeoutOnPullWith[F2, O2](timeout)(_ => onTimeout)
+
+  /** Stops pulling from this stream if it does not emit a new chunk within
+    * `timeout` after it is requested, and starts pulling from `onTimeout`
+    * instead. No timeout is applied if `timeout` is infinite.
+    */
+  def timeoutOnPullTo[F2[x] >: F[x]: Temporal, O2 >: O](
+      timeout: Duration,
+      onTimeout: => Stream[F2, O2]
+  ): Stream[F2, O2] = timeout match {
+    case fd: FiniteDuration => timeoutOnPullTo[F2, O2](fd, onTimeout)
+    case _                  => this
+  }
 
   /** Applies the pipe `f` if this stream does not emit a new chunk within the given `timeout` after
     * it is requested.
@@ -2998,6 +3046,16 @@ final class Stream[+F[_], +O] private[fs2] (private[fs2] val underlying: Pull[F,
     .pull
     .timeoutWith(timeout)(_.stream.through(f).pull.echo)
     .stream
+
+  /** Applies `f` if this stream does not emit a new chunk within `timeout` after it is requested,
+    * or never if `timeout` is infinite.
+    */
+  def timeoutOnPullWith[F2[x] >: F[x]: Temporal, O2 >: O](timeout: Duration)(
+      f: Pipe[F2, O2, O2]
+  ): Stream[F2, O2] = timeout match {
+    case fd: FiniteDuration => timeoutOnPullWith[F2, O2](fd)(f)
+    case _                  => this
+  }
 
   /** Creates a [[Publisher]] from this [[Stream]].
     *
@@ -4192,15 +4250,30 @@ object Stream extends StreamLowPriority {
       .rethrow
   }
 
-  /** A single-element `Stream` that waits for the duration `d` before emitting unit.
+  /** A single-element `Stream` that waits for the finite duration `d` before emitting unit.
     */
   def sleep[F[_]](d: FiniteDuration)(implicit t: Temporal[F]): Stream[F, Unit] =
+    Stream.eval(t.sleep(d))
+
+  /** A single-element `Stream` that waits for the duration `d` before emitting unit.
+    *
+    * If the duration is infinite, the stream will never complete.
+    */
+  def sleep[F[_]](d: Duration)(implicit t: Temporal[F]): Stream[F, Unit] =
     Stream.eval(t.sleep(d))
 
   /** Alias for `sleep(d).drain`. Often used in conjunction with `++` (i.e., `sleep_(..) ++ s`) as a more
     * performant version of `sleep(..) >> s`.
     */
   def sleep_[F[_]](d: FiniteDuration)(implicit t: Temporal[F]): Stream[F, Nothing] =
+    Stream.exec(t.sleep(d))
+
+  /** Alias for `sleep(d).drain`. Often used in conjunction with `++` (i.e., `sleep_(..) ++ s`) as a more
+    * performant version of `sleep(..) >> s`.
+    *
+    * If the duration is infinite, the stream will never complete.
+    */
+  def sleep_[F[_]](d: Duration)(implicit t: Temporal[F]): Stream[F, Nothing] =
     Stream.exec(t.sleep(d))
 
   /** Starts the supplied task and cancels it as finalization of the returned stream.
@@ -5211,6 +5284,16 @@ object Stream extends StreamLowPriority {
             }
         go(timedPull)
       }
+
+    /** When duration is finite, behaves as `timeoutWith` for a `FiniteDuration`.
+      * otherwise behaves as `echo`.
+      */
+    def timeoutWithDuration[O2 >: O](t: Duration)(f: Pull[F, O2, Unit] => Pull[F, O2, Unit])(
+        implicit F: Temporal[F]
+    ): Pull[F, O2, Unit] = t match {
+      case fd: FiniteDuration => timeoutWith[O2](fd)(f)
+      case _                  => this.echo
+    }
   }
 
   /** Projection of a `Stream` providing various ways to compile a `Stream[F,O]` to a `G[...]`. */

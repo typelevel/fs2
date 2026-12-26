@@ -24,6 +24,8 @@ package fs2
 import cats.effect.IO
 import cats.effect.kernel.Ref
 import org.scalacheck.Prop.forAll
+import scala.concurrent.duration._
+import cats.effect.testkit.TestControl
 
 class PullSuite extends Fs2Suite {
   test("early termination of uncons") {
@@ -104,5 +106,23 @@ class PullSuite extends Fs2Suite {
       }
 
     Pull.loopEither(func)(0).stream.compile.drain
+  }
+
+  group("sleep") {
+    test("sleep for a finite duration") {
+      TestControl
+        .executeEmbed(
+          IO.monotonic.flatMap { start =>
+            Pull.sleep[IO](1.second).stream.compile.drain >> IO.monotonic.map(_ - start)
+          }
+        )
+        .assertEquals(1.seconds)
+    }
+
+    test("sleep for an infinite duration does not terminate") {
+      val prog = Pull.sleep[IO](Duration.Inf).stream.compile.drain
+
+      TestControl.executeEmbed(prog).intercept[TestControl.NonTerminationException]
+    }
   }
 }
