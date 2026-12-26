@@ -5288,7 +5288,7 @@ object Stream extends StreamLowPriority {
     /** When duration is finite, behaves as `timeoutWith` for a `FiniteDuration`.
       * otherwise behaves as `echo`.
       */
-    def timeoutWith[O2 >: O](t: Duration)(f: Pull[F, O2, Unit] => Pull[F, O2, Unit])(implicit
+    def timeoutWithDuration[O2 >: O](t: Duration)(f: Pull[F, O2, Unit] => Pull[F, O2, Unit])(implicit
         F: Temporal[F]
     ): Pull[F, O2, Unit] = t match {
       case fd: FiniteDuration => timeoutWith[O2](fd)(f)
