@@ -353,4 +353,46 @@ class TimedPullsSuite extends Fs2Suite {
 
     TestControl.executeEmbed(prog)
   }
+
+  private def checkTimeoutReset(reset: Pull.Timed[IO, Int] => Pull[IO, Nothing, Unit]): IO[Unit] = {
+    val source = Stream.emit(1) ++ Stream.sleep_[IO](3.seconds) ++ Stream.emit(2)
+    val prog = source.pull
+      .timed { first =>
+        first.timeout(1.second) >> first.uncons.flatMap {
+          case Some((Right(chunk), next)) if chunk.toList == List(1) =>
+            reset(next) >> Pull.eval(IO.sleep(2.seconds)) >> next.uncons.flatMap {
+              case Some((Right(chunk), _)) if chunk.toList == List(2) => Pull.done
+              case other => fail(s"Expected second element without a timeout, received $other")
+            }
+          case other => fail(s"Expected first element without a timeout, received $other")
+        }
+      }
+      .stream
+      .compile
+      .drain
+
+    TestControl.executeEmbed(prog)
+  }
+
+  test("0 length timeout reset after pulling an element") {
+    checkTimeoutReset(_.timeout(Duration.Zero))
+  }
+
+  test("infinite timeout reset after pulling an element") {
+    checkTimeoutReset(_.timeout(Duration.Inf))
+  }
+
+  test("infinite timeout does not terminate") {
+    val prog = (Stream.never[IO] ++ Stream.emit(1)).pull
+      .timed { tp =>
+        tp.timeout(Duration.Inf) >> tp.uncons.flatMap { result =>
+          fail(s"Expected no result, received $result")
+        }
+      }
+      .stream
+      .compile
+      .drain
+
+    TestControl.executeEmbed(prog).intercept[TestControl.NonTerminationException]
+  }
 }

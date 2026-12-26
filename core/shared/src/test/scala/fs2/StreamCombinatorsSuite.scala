@@ -850,6 +850,16 @@ class StreamCombinatorsSuite extends Fs2Suite {
       TestControl.executeEmbed(groupedWithin.assertEmitsSameAs(expected))
     }
 
+    test("should be equivalent to chunkN when timeout is infinite") {
+      val s = Stream.range(0, 100)
+      val size = 5
+
+      val groupedWithin = s.covary[IO].groupWithin(size, Duration.Inf).map(_.toList)
+      val expected = s.chunkN(size).map(_.toList)
+
+      TestControl.executeEmbed(groupedWithin.assertEmitsSameAs(expected))
+    }
+
     test(
       "should return a finite stream back in a single chunk given a group size equal to the stream size and an absurdly high duration"
     ) {
@@ -1775,6 +1785,13 @@ class StreamCombinatorsSuite extends Fs2Suite {
         Stream.never[IO].timeout(100.millis).intercept[TimeoutException]
       }
     }
+    test("infinite timeout never terminates") {
+      TestControl
+        .executeEmbed {
+          Stream.never[IO].timeout(Duration.Inf).compile.drain
+        }
+        .intercept[TestControl.NonTerminationException]
+    }
 
     test("not trigger timeout on successfully completed stream") {
       TestControl.executeEmbed {
@@ -1843,6 +1860,26 @@ class StreamCombinatorsSuite extends Fs2Suite {
         .intercept[IllegalStateException]
         .void
         .assert
+    }
+  }
+
+  group("sleep") {
+    test("sleep for a finite duration") {
+      TestControl
+        .executeEmbed(
+          IO.monotonic.flatMap { start =>
+            Stream.sleep[IO](1.second).compile.drain >> IO.monotonic.map(_ - start)
+          }
+        )
+        .assertEquals(1.seconds)
+    }
+
+    test("sleep for an infinite duration") {
+      TestControl
+        .executeEmbed {
+          Stream.sleep[IO](Duration.Inf).compile.drain
+        }
+        .intercept[TestControl.NonTerminationException]
     }
   }
 
